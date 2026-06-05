@@ -11,9 +11,32 @@ return {
 		local dap = require("dap")
 		local dapui = require("dapui")
 
-		-- ── UI ────────────────────────────────────────────────────────────────────
-		dapui.setup()
+		-- ── UI 設定 ──────────────────────────────────────────────────────────────
+		-- 明確設定佈局，讓底部同時顯示獨立的 repl 與 console 面板
+		dapui.setup({
+			layouts = {
+				{
+					elements = {
+						{ id = "scopes", size = 0.25 },
+						{ id = "breakpoints", size = 0.25 },
+						{ id = "stacks", size = 0.25 },
+						{ id = "watches", size = 0.25 },
+					},
+					position = "left",
+					size = 40,
+				},
+				{
+					elements = {
+						{ id = "repl", size = 0.5 }, -- 左半邊放 REPL 互動視窗
+						{ id = "console", size = 0.5 }, -- 右半邊放獨立的應用程式輸出面板
+					},
+					position = "bottom",
+					size = 12,
+				},
+			},
+		})
 
+		-- 自動開啟/關閉 UI 面板
 		dap.listeners.after.event_initialized["dapui_config"] = function()
 			dapui.open()
 		end
@@ -26,8 +49,6 @@ return {
 
 		vim.fn.sign_define("DapBreakpoint", { text = "🔴", texthl = "", linehl = "", numhl = "" })
 		vim.fn.sign_define("DapStopped", { text = "▶️", texthl = "", linehl = "", numhl = "" })
-
-		dap.defaults.fallback.terminal_win_cmd = "belowright 12new"
 
 		---------------------------------------------------------------------------
 		-- 1. PYTHON
@@ -42,24 +63,30 @@ return {
 				path = "dlv",
 				initialize_timeout_sec = 20,
 			},
-			dap_configurations = {
-				{
-					type = "go",
-					name = "Debug App (Console Output)",
-					request = "launch",
-					program = "${file}",
-					console = "integratedTerminal",
-				},
-				{
-					type = "go",
-					name = "Debug Test (Console Output)",
-					request = "launch",
-					mode = "test",
-					program = "${file}",
-					console = "integratedTerminal",
-				},
-			},
 		})
+
+		-- 徹底修復新版 dlv (Delve) 標準輸出流漏失的覆蓋設定
+		dap.configurations.go = {
+			{
+				type = "go",
+				name = "Debug App (DAP Console Fix)",
+				request = "launch",
+				program = "${file}",
+				-- 關鍵修復一：強迫 Delve 把 stdout 透過 remote 封包發送回 DAP 客戶端
+				outputMode = "remote",
+				-- 關鍵修復二：引導回 nvim-dap-ui 的右側獨立 console 面板
+				console = "internalConsole",
+			},
+			{
+				type = "go",
+				name = "Debug Test (DAP Console Fix)",
+				request = "launch",
+				mode = "test",
+				program = "${file}",
+				outputMode = "remote",
+				console = "internalConsole",
+			},
+		}
 
 		---------------------------------------------------------------------------
 		-- 3. C / C++ / RUST / ASM — Host binaries (codelldb)
@@ -106,6 +133,8 @@ return {
 		---------------------------------------------------------------------------
 
 		-- cpptools adapter（支援 MIMode gdb，可正確處理 ARM bare-metal）
+
+		-- cpptools adapter（支援 MIMode gdb，可正確處理 ARM bare-metal）
 		dap.adapters.cppdbg = {
 			type = "executable",
 			id = "cppdbg",
@@ -150,45 +179,41 @@ return {
 				},
 				-- 連上 OpenOCD 之後才執行 monitor 指令
 				postRemoteConnectCommands = {
-					{
-						text = "monitor reset halt",
-						ignoreFailures = false,
-					},
-					{
-						text = "load",
-						ignoreFailures = false,
-					},
-					{
-						text = "monitor reset halt",
-						ignoreFailures = false,
-					},
-					{
-						text = "break Reset_Handler",
-						ignoreFailures = false,
-					},
+					{ text = "monitor reset halt", ignoreFailures = false },
+					{ text = "load", ignoreFailures = false },
+					{ text = "monitor reset halt", ignoreFailures = false },
+					{ text = "break Reset_Handler", ignoreFailures = false },
 				},
 			}
 		end
 
 		local arm_embedded_config = {
-			-- ── Blue Pill ──────────────────────────────────────────────────────────
 			make_stm32_config("STM32 Blue Pill — ST-Link", "blue", "stlink"),
 			make_stm32_config("STM32 Blue Pill — J-Link", "blue", "jlink"),
 			make_stm32_config("STM32 Blue Pill — J-Link OB", "blue", "jlink-ob"),
-			-- ── Black Pill ─────────────────────────────────────────────────────────
 			make_stm32_config("STM32 Black Pill — ST-Link", "black", "stlink"),
 			make_stm32_config("STM32 Black Pill — J-Link", "black", "jlink"),
 			make_stm32_config("STM32 Black Pill — J-Link OB", "black", "jlink-ob"),
 		}
 
-		-- 合併 host 與 embedded 設定
-		dap.configurations.c = vim.list_extend(compiled_lang_config, arm_embedded_config)
-		dap.configurations.cpp = dap.configurations.c
-		dap.configurations.rust = vim.list_extend(compiled_lang_config, arm_embedded_config)
-		dap.configurations.asm = vim.list_extend(compiled_lang_config, arm_embedded_config)
+		local function get_combined_configs()
+			local result = {}
+			for _, v in ipairs(compiled_lang_config) do
+				table.insert(result, v)
+			end
+			for _, v in ipairs(arm_embedded_config) do
+				table.insert(result, v)
+			end
+			return result
+		end
+
+		dap.configurations.c = get_combined_configs()
+		dap.configurations.cpp = get_combined_configs()
+		dap.configurations.rust = get_combined_configs()
+		dap.configurations.asm = get_combined_configs()
 
 		---------------------------------------------------------------------------
-		-- KEYMAPS
+		-- 按鍵對應 (KEYMAPS)
 		---------------------------------------------------------------------------
 		local keymap = vim.keymap
 
@@ -200,7 +225,7 @@ return {
 		keymap.set("n", "<leader>du", dapui.toggle, { desc = "DAP: Toggle UI" })
 		keymap.set("n", "<leader>dr", dap.repl.open, { desc = "DAP: Open REPL" })
 
-		-- Go 專屬
+		-- Go 專用快捷鍵
 		keymap.set("n", "<leader>dgt", function()
 			require("dap-go").debug_test()
 		end, { desc = "DAP Go: Debug Current Test" })
