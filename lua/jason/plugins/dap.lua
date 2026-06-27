@@ -12,7 +12,6 @@ return {
 		local dapui = require("dapui")
 
 		-- ── UI 設定 ──────────────────────────────────────────────────────────────
-		-- 明確設定佈局，讓底部同時顯示獨立的 repl 與 console 面板
 		dapui.setup({
 			layouts = {
 				{
@@ -27,8 +26,8 @@ return {
 				},
 				{
 					elements = {
-						{ id = "repl", size = 0.5 }, -- 左半邊放 REPL 互動視窗
-						{ id = "console", size = 0.5 }, -- 右半邊放獨立的應用程式輸出面板
+						{ id = "repl", size = 0.5 },
+						{ id = "console", size = 0.5 },
 					},
 					position = "bottom",
 					size = 12,
@@ -65,16 +64,13 @@ return {
 			},
 		})
 
-		-- 徹底修復新版 dlv (Delve) 標準輸出流漏失的覆蓋設定
 		dap.configurations.go = {
 			{
 				type = "go",
 				name = "Debug App (DAP Console Fix)",
 				request = "launch",
 				program = "${file}",
-				-- 關鍵修復一：強迫 Delve 把 stdout 透過 remote 封包發送回 DAP 客戶端
 				outputMode = "remote",
-				-- 關鍵修復二：引導回 nvim-dap-ui 的右側獨立 console 面板
 				console = "internalConsole",
 			},
 			{
@@ -89,7 +85,7 @@ return {
 		}
 
 		---------------------------------------------------------------------------
-		-- 3. C / C++ / RUST / ASM — Host binaries (codelldb)
+		-- 3. C / C++ / RUST — Host binaries (codelldb)
 		---------------------------------------------------------------------------
 		dap.adapters.codelldb = {
 			type = "server",
@@ -102,7 +98,7 @@ return {
 
 		local compiled_lang_config = {
 			{
-				name = "Launch Compiled Binary",
+				name = "Launch Host Compiled Binary",
 				type = "codelldb",
 				request = "launch",
 				program = function()
@@ -116,23 +112,7 @@ return {
 
 		---------------------------------------------------------------------------
 		-- 4. STM32 Embedded — cpptools (OpenDebugAD7) + arm-none-eabi-gdb + OpenOCD
-		--
-		-- 建構：
-		--   cmake -DBOARD=BLUE_PILL  -DPROBE=stlink   -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Debug -B build/blue-stlink   && cmake --build build/blue-stlink
-		--   cmake -DBOARD=BLUE_PILL  -DPROBE=jlink    -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Debug -B build/blue-jlink    && cmake --build build/blue-jlink
-		--   cmake -DBOARD=BLUE_PILL  -DPROBE=jlink-ob -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Debug -B build/blue-jlink-ob && cmake --build build/blue-jlink-ob
-		--   cmake -DBOARD=BLACK_PILL -DPROBE=stlink   -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Debug -B build/black-stlink  && cmake --build build/black-stlink
-		--   cmake -DBOARD=BLACK_PILL -DPROBE=jlink    -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Debug -B build/black-jlink   && cmake --build build/black-jlink
-		--   cmake -DBOARD=BLACK_PILL -DPROBE=jlink-ob -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Debug -B build/black-jlink-ob && cmake --build build/black-jlink-ob
-		--
-		-- 啟動 OpenOCD（先跑，再按 <leader>dc）：
-		--   Blue Pill  stlink:    openocd -f debug/stlink.cfg   -f target/stm32f1x.cfg -c "init" -c "reset halt"
-		--   Blue Pill  jlink:     openocd -f debug/jlink.cfg    -f target/stm32f1x.cfg -c "init" -c "reset halt"
-		--   Black Pill jlink:     openocd -f debug/jlink.cfg    -f target/stm32f4x.cfg -c "init" -c "reset halt"
-		--   Black Pill jlink-ob:  openocd -f debug/jlink-ob.cfg -f target/stm32f4x.cfg -c "init" -c "reset halt"
 		---------------------------------------------------------------------------
-
-		-- cpptools adapter（支援 MIMode gdb，可正確處理 ARM bare-metal）
 
 		-- cpptools adapter（支援 MIMode gdb，可正確處理 ARM bare-metal）
 		dap.adapters.cppdbg = {
@@ -152,7 +132,6 @@ return {
 		end
 
 		local function make_stm32_config(name, board, probe)
-			local arch = (board == "black") and "armv7e-m" or "armv7-m"
 			return {
 				name = name,
 				type = "cppdbg",
@@ -167,33 +146,37 @@ return {
 				miDebuggerServerAddress = "localhost:3333",
 				setupCommands = {
 					{
-						-- pretty printing
 						text = "-enable-pretty-printing",
-						ignoreFailures = false,
+						ignoreFailures = true,
 					},
 					{
-						-- 設定架構
-						text = "set architecture " .. arch,
+						text = "set remotetimeout 10",
 						ignoreFailures = true,
 					},
 				},
-				-- 連上 OpenOCD 之後才執行 monitor 指令
 				postRemoteConnectCommands = {
 					{ text = "monitor reset halt", ignoreFailures = false },
 					{ text = "load", ignoreFailures = false },
 					{ text = "monitor reset halt", ignoreFailures = false },
+					{ text = "delete breakpoints", ignoreFailures = true },
 					{ text = "break Reset_Handler", ignoreFailures = false },
 				},
 			}
 		end
 
 		local arm_embedded_config = {
+			-- ── Blue Pill (STM32F103C8T6, Cortex-M3) ──────────────────────────────
 			make_stm32_config("STM32 Blue Pill — ST-Link", "blue", "stlink"),
 			make_stm32_config("STM32 Blue Pill — J-Link", "blue", "jlink"),
 			make_stm32_config("STM32 Blue Pill — J-Link OB", "blue", "jlink-ob"),
+			-- ── Black Pill (STM32F411CEU6, Cortex-M4F) ────────────────────────────
 			make_stm32_config("STM32 Black Pill — ST-Link", "black", "stlink"),
 			make_stm32_config("STM32 Black Pill — J-Link", "black", "jlink"),
 			make_stm32_config("STM32 Black Pill — J-Link OB", "black", "jlink-ob"),
+			-- ── Green Pill (STM32F072CBT6, Cortex-M0) ─────────────────────────────
+			make_stm32_config("STM32 Green Pill — ST-Link", "green", "stlink"),
+			make_stm32_config("STM32 Green Pill — J-Link", "green", "jlink"),
+			make_stm32_config("STM32 Green Pill — J-Link OB", "green", "jlink-ob"),
 		}
 
 		local function get_combined_configs()
@@ -207,13 +190,33 @@ return {
 			return result
 		end
 
-		dap.configurations.c = get_combined_configs()
-		dap.configurations.cpp = get_combined_configs()
-		dap.configurations.rust = get_combined_configs()
-		dap.configurations.asm = get_combined_configs()
+		-- 將啟動設定指派給主要開發語言
+		local configs = get_combined_configs()
+		dap.configurations.c = configs
+		dap.configurations.cpp = configs
+		dap.configurations.rust = configs
+
+		-- 【修正】ASM 檔案不需要獨立的 Launch 選單，除錯啟動通常從 C 的 main 開始。
+		-- 如果你人在 .s / .asm 檔案想直接按下續接，讓它共用 C 的配置，避免重複詢問。
+		dap.configurations.asm = configs
 
 		---------------------------------------------------------------------------
-		-- 按鍵對應 (KEYMAPS)
+		-- 5. 關鍵防禦：阻斷 dapui 內部特殊虛窗引發的錯誤提示
+		---------------------------------------------------------------------------
+		local dapui_types = {
+			"dapui_console",
+			"dapui_watches",
+			"dapui_stacks",
+			"dapui_breakpoints",
+			"dapui_variables",
+			"dap-repl",
+		}
+		for _, ft in ipairs(dapui_types) do
+			dap.configurations[ft] = {}
+		end
+
+		---------------------------------------------------------------------------
+		-- KEYMAPS
 		---------------------------------------------------------------------------
 		local keymap = vim.keymap
 
@@ -225,7 +228,69 @@ return {
 		keymap.set("n", "<leader>du", dapui.toggle, { desc = "DAP: Toggle UI" })
 		keymap.set("n", "<leader>dr", dap.repl.open, { desc = "DAP: Open REPL" })
 
-		-- Go 專用快捷鍵
+		-- ── 組合語言專用單步除錯（GDB / LLDB 原生指令版） ─────────────────────────────
+
+		keymap.set("n", "<leader>dsi", function()
+			local dap = require("dap")
+			local session = dap.session()
+			if session then
+				local adapter_type = session.config.type
+				if adapter_type == "codelldb" then
+					-- LLDB 的指令級步進（Step Into Instruction）
+					dap.repl.execute("si")
+					-- 步進後自動刷新並印出最新 ASM
+					dap.repl.execute("disassemble --frame")
+				else
+					-- GDB 的指令級步進（Step Into Instruction）
+					dap.repl.execute("stepi")
+					-- 步進後自動刷新並印出最新 ASM
+					dap.repl.execute("disassemble $pc-20, $pc+20")
+				end
+			end
+		end, { desc = "DAP ASM: Step Into Instruction" })
+
+		keymap.set("n", "<leader>dso", function()
+			local dap = require("dap")
+			local session = dap.session()
+			if session then
+				local adapter_type = session.config.type
+				if adapter_type == "codelldb" then
+					-- LLDB 的指令級跳過（Step Over Instruction）
+					dap.repl.execute("ni")
+					-- 步進後自動刷新並印出最新 ASM
+					dap.repl.execute("disassemble --frame")
+				else
+					-- GDB 的指令級跳過（Step Over Instruction）
+					dap.repl.execute("nexti")
+					-- 步進後自動刷新並印出最新 ASM
+					dap.repl.execute("disassemble $pc-20, $pc+20")
+				end
+			end
+		end, { desc = "DAP ASM: Step Over Instruction" })
+
+		-- 【修正版】確保 LLDB/GDB 能正確辨識並執行反組譯指令
+		keymap.set("n", "<leader>da", function()
+			local session = dap.session()
+			if not session then
+				print("沒有正在執行的除錯 Session！")
+				return
+			end
+
+			-- 確保 REPL 視窗是開啟的
+			dap.repl.open()
+
+			local adapter_type = session.config.type
+			if adapter_type == "codelldb" then
+				-- 在 codelldb 中，使用 `dap.repl.execute` 來強制執行除錯器原生指令
+				-- 或者是透過在指令前加上 `?`（如 `?disassemble`）來告知它這是 CLI command
+				dap.repl.execute("disassemble --frame")
+			else
+				-- GDB (STM32 cppdbg)
+				dap.repl.execute("disassemble $pc-40, $pc+40")
+			end
+		end, { desc = "DAP: Send ASM Disassembly to REPL" })
+
+		-- Go 專用
 		keymap.set("n", "<leader>dgt", function()
 			require("dap-go").debug_test()
 		end, { desc = "DAP Go: Debug Current Test" })
