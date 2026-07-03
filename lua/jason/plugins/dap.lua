@@ -113,6 +113,23 @@ return {
 		---------------------------------------------------------------------------
 		-- 4. STM32 Embedded — cpptools (OpenDebugAD7) + arm-none-eabi-gdb + OpenOCD
 		---------------------------------------------------------------------------
+		-- 4. STM32 Embedded — cpptools (OpenDebugAD7) + arm-none-eabi-gdb + OpenOCD
+		--
+		-- 建構：
+		--   cmake -DBOARD=BLUE_PILL  -DPROBE=stlink   -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Debug -B build/blue-stlink    && cmake --build build/blue-stlink
+		--   cmake -DBOARD=BLACK_PILL -DPROBE=jlink    -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Debug -B build/black-jlink    && cmake --build build/black-jlink
+		--   cmake -DBOARD=GREEN_PILL -DPROBE=jlink-ob -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Debug -B build/green-jlink-ob && cmake --build build/green-jlink-ob
+		--   cmake -DBOARD=GREEN_PILL -DPROBE=stlink   -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Debug -B build/green-stlink   && cmake --build build/green-stlink
+		--
+		-- 啟動 OpenOCD（先跑，再按 <leader>dc）：
+		--   Blue Pill  stlink:    openocd -f debug/stlink.cfg    -f target/stm32f1x.cfg -c "init" -c "reset halt"
+		--   Blue Pill  jlink:     openocd -f debug/jlink.cfg     -f target/stm32f1x.cfg -c "init" -c "reset halt"
+		--   Black Pill jlink:     openocd -f debug/jlink.cfg     -f target/stm32f4x.cfg -c "init" -c "reset halt"
+		--   Black Pill jlink-ob:  openocd -f debug/jlink-ob.cfg  -f target/stm32f4x.cfg -c "init" -c "reset halt"
+		--   Green Pill any probe: openocd -f debug/green-pill.cfg                       -c "init" -c "reset halt"
+		--     （green-pill.cfg 內已 source target/stm32f0x.cfg，不需再加 -f）
+		---------------------------------------------------------------------------
+		---------------------------------------------------------------------------
 
 		-- cpptools adapter（支援 MIMode gdb，可正確處理 ARM bare-metal）
 		dap.adapters.cppdbg = {
@@ -298,5 +315,45 @@ return {
 		keymap.set("n", "<leader>dgl", function()
 			require("dap-go").debug_last_test()
 		end, { desc = "DAP Go: Debug Last Test" })
+
+		---------------------------------------------------------------------------
+		-- 自動/手動切換 compile_commands.json 的快捷指令
+		---------------------------------------------------------------------------
+		---------------------------------------------------------------------------
+		-- 自動/手動切換 compile_commands.json 的快捷指令
+		---------------------------------------------------------------------------
+		vim.api.nvim_create_user_command("SetBoardLsp", function(opts)
+			local board_dir = opts.args
+			local src = vim.fn.getcwd() .. "/build/" .. board_dir .. "/compile_commands.json"
+			local dest = vim.fn.getcwd() .. "/compile_commands.json"
+
+			if vim.fn.filereadable(src) == 1 then
+				vim.fn.system({ "ln", "-sf", src, dest })
+
+				-- ── 修正這裡：改用 Neovim 內建的 Lua API 重啟所有作用中的 LSP ──
+				for _, client in ipairs(vim.lsp.get_clients()) do
+					client.request("workspace/didChangeWatchedFiles", {}, function() end, 0)
+					vim.lsp.stop_client(client.id)
+				end
+				-- 延遲一小段時間讓舊 Client 釋放，隨後觸發自動重啟
+				vim.defer_fn(function()
+					vim.cmd("edit!") -- 重新讀取當前 Buffer，這會自動觸發 LSP 重新啟動
+				end, 200)
+
+				print("LSP successfully switched to: " .. board_dir)
+			else
+				print("Error: compile_commands.json not found in build/" .. board_dir)
+			end
+		end, {
+			nargs = 1,
+			complete = function()
+				local dirs = vim.fn.glob(vim.fn.getcwd() .. "/build/*", 0, 1)
+				local result = {}
+				for _, dir in ipairs(dirs) do
+					table.insert(result, vim.fn.fnamemodify(dir, ":t"))
+				end
+				return result
+			end,
+		})
 	end,
 }

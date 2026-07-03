@@ -21,6 +21,12 @@ return {
         lua = { "stylua" },
         python = { "isort", "black" },
       },
+      -- add for fix StyLua error
+      formatters ={
+        stylua = {
+          args = { "lsp", "--stdin-filepath", "$FILENAME" },
+        },
+      },
       format_on_save = {
         lsp_fallback = true,
         async = false,
