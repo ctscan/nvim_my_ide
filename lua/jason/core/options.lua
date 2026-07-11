@@ -43,3 +43,6 @@ opt.splitbelow = true -- split vertical window to the bottom`
 
 -- turn off swapfile
 opt.swapfile = false
+
+-- hide list char
+opt.listchars = { tab = "»·", trail = "·", nbsp = "✦" }
