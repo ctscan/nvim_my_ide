@@ -153,6 +153,7 @@ return {
 
 		---------------------------------------------------------------------------
 		-- 4. 關鍵防禦：阻斷 dapui 內部特殊虛窗引發的錯誤提示
+    -- cmake -DBOARD=GREEN_PILL -DPROBE=stlink -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Debug -B build/green-stlink -DCMAKE_EXPORT_COMPILE_COMMANDS=ON  && cmake --build build/green-stlink
 		---------------------------------------------------------------------------
 		local dapui_types = { "dapui_console", "dapui_watches", "dapui_stacks", "dapui_breakpoints", "dapui_variables", "dap-repl" }
 		for _, ft in ipairs(dapui_types) do dap.configurations[ft] = {} end
