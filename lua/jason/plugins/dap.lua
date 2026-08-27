@@ -11,6 +11,24 @@ return {
 		local dap = require("dap")
 		local dapui = require("dapui")
 
+		-- 全局變數：用於追蹤背景 OpenOCD 的 Job ID
+		local openocd_job_id = nil
+		local st_util_job_id = nil
+
+		-- 輔助函式：停止背景 OpenOCD
+		local function stop_debug_servers()
+			if openocd_job_id then
+				vim.fn.jobstop(openocd_job_id)
+				openocd_job_id = nil
+				vim.notify("OpenOCD auto closed", vim.log.levels.INFO)
+			end
+      if st_util_job_id then
+        vim.fn.jobstop(st_util_job_id)
+        st_util_job_id = nil
+				vim.notify("st-util auto closed", vim.log.levels.INFO)
+      end
+		end
+
 		-- ── UI 設定 ──────────────────────────────────────────────────────────────
 		dapui.setup({
 			layouts = {
@@ -35,16 +53,31 @@ return {
 			},
 		})
 
-		-- 自動開啟/關閉 UI 面板
+		-- 自動開啟/關閉 UI 面板 & 自動清理 OpenOCD 進程
 		dap.listeners.after.event_initialized["dapui_config"] = function()
 			dapui.open()
 		end
-		dap.listeners.before.event_terminated["dapui_config"] = function()
-			dapui.close()
-		end
-		dap.listeners.before.event_exited["dapui_config"] = function()
-			dapui.close()
-		end
+
+    local function cleanup_session()
+      dapui.close()
+      stop_debug_servers()
+      if asm_win and vim.api.nvim_win_is_valid(asm_win) then
+        pcall(vim.api.nvim_win_close, asm_win, true)
+      end
+    end
+
+		dap.listeners.before.event_terminated["dapui_config"] = cleanup_session()
+		dap.listeners.before.event_exited["dapui_config"] = cleanup_session()
+		dap.listeners.before.event_disconnected["dapui_config"] = cleanup_session()
+
+    vim.api.nvim_create_autocmd("VimLeavePre", {
+      group = vim.api.nvim_create_augroup("OpenOCDCleanupOnExit", { clear = true }),
+      callback = function()
+        stop_debug_servers()
+      end,
+    })
+
+
 
 		vim.fn.sign_define("DapBreakpoint", { text = "🔴", texthl = "", linehl = "", numhl = "" })
 		vim.fn.sign_define("DapStopped", { text = "▶️", texthl = "", linehl = "", numhl = "" })
@@ -86,7 +119,7 @@ return {
 		}
 
 		---------------------------------------------------------------------------
-		-- 3. STM32 Embedded — cpptools + arm-none-eabi-gdb + st-util (Port 4242)
+		-- 3. OpenOCD 自動選單啟動邏輯與 GDB Adapter 設定 (Port 4242)
 		---------------------------------------------------------------------------
 		dap.adapters.cppdbg = {
 			type = "executable",
@@ -94,11 +127,102 @@ return {
 			command = vim.fn.stdpath("data") .. "/mason/bin/OpenDebugAD7",
 		}
 
-		local function find_elf(board, probe)
-			local build_dir = vim.fn.getcwd() .. "/build/" .. board .. "-" .. probe
+		local function find_elf(board)
+			vim.notify("using: " .. board, vim.log.levels.INFO)
+			local build_dir = vim.fn.getcwd() .. "/build/" .. board .. "/app/"
 			local elf = vim.fn.glob(build_dir .. "/*.elf")
 			if elf ~= "" then return elf end
 			return vim.fn.input("Path to ELF: ", build_dir .. "/", "file")
+		end
+
+		-- 自動選擇 Target CFG 並開啟 OpenOCD (GDB Port: 4242)
+		local function start_debug_server(probe, callback)
+      -- make sure previous session closed
+      stop_debug_servers()
+      -------------------------------------------------------------------------------------
+      -- condition A: select ST-Link --> direct start st-util, auto identify target device
+      -------------------------------------------------------------------------------------
+      if probe == "stlink" then
+        vim.notify("Staring st-util (GDB @ 4242)...", vim.log.levels.INFO)
+        st_util_job_id = vim.fn.jobstart({ "st-util", "-p", "4242" }, {
+          on_stderr = function(_, data)
+            -- pint st-util stderr log
+          end,
+          on_exit = function(_, code)
+            if code ~= 0 and code ~= 143 then
+              vim.notify("st-util exit abnormally, Exit code: " .. code, vim.log.levels.ERROR)
+            end
+          end,
+        })
+
+        -- wait 500 ms to let st-util create GDB server
+        vim.defer_fn(function()
+          callback()
+        end, 500)
+        return
+      end
+      -------------------------------------------------------------------------------------
+      -- condition B: other Probe(DAP-Link, J-Link) --> pop up target menu and start OpenOCD
+      -------------------------------------------------------------------------------------
+			-- 定義 Interface 設定
+			local interface_map = {
+				dap = "interface/cmsis-dap.cfg",
+				jlink = "interface/jlink.cfg",
+			}
+
+			local interface_cfg = interface_map[probe] or "interface/cmsis-dap.cfg"
+
+			-- 常用 Target 選單（可自行擴充）
+			local target_options = {
+				"target/stm32f4x.cfg (F411 / F401 / F407 Black Pill)",
+				"target/stm32f1x.cfg (F103 Blue Pill)",
+				"target/stm32f0x.cfg (F07x Green Pill)",
+				"target/stm32l4x.cfg",
+				"target/esp32.cfg",
+				"✍️ 手動輸入 Target cfg 路徑",
+				"🚫 不啟動 OpenOCD (使用目前已在背景執行的服務)",
+			}
+
+			vim.ui.select(target_options, { prompt = "請選擇 OpenOCD Target Config:" }, function(choice)
+				if not choice or choice:find("不啟動") then
+					callback()
+					return
+				end
+
+				local target_cfg = ""
+				if choice:find("手動輸入") then
+					target_cfg = vim.fn.input("輸入 Target CFG (例如 target/stm32f4x.cfg): ", "target/")
+				else
+					target_cfg = choice:match("^(%S+)")
+				end
+
+				-- 確保舊的 OpenOCD 已先關閉
+				stop_debug_servers()
+
+				-- 組裝 OpenOCD 指令
+				local cmd = {
+					"openocd",
+					"-f", interface_cfg,
+					"-f", target_cfg,
+					"-c", "gdb_port 4242",
+				}
+
+				vim.notify("正在啟動 OpenOCD (" .. interface_cfg .. " + " .. target_cfg .. ")...", vim.log.levels.INFO)
+
+				-- 使用 jobstart 背景開啟 OpenOCD，並捕獲錯誤輸出
+				openocd_job_id = vim.fn.jobstart(cmd, {
+					on_exit = function(_, code)
+						if code ~= 0 and code ~= 143 then -- 143 是正常的 SIGTERM (被 jobstop 殺掉)
+							vim.notify("OpenOCD 異常退出，Exit code: " .. code, vim.log.levels.ERROR)
+						end
+					end,
+				})
+
+				-- 等待 500ms 讓 OpenOCD 成功初始化 Server 並監聽 Port 4242
+				vim.defer_fn(function()
+					callback()
+				end, 500)
+			end)
 		end
 
 		local function make_stm32_config(name, board, probe)
@@ -107,21 +231,27 @@ return {
 				type = "cppdbg",
 				request = "launch",
 				program = function()
-					return find_elf(board, probe)
+					-- 使用 coroutine 等待 OpenOCD 選單完成後再回傳 ELF 路徑
+					local co = coroutine.running()
+					start_debug_server(probe, function()
+						local elf = find_elf(board)
+						coroutine.resume(co, elf)
+					end)
+					return coroutine.yield()
 				end,
 				cwd = "${workspaceFolder}",
 				stopAtEntry = true,
 				MIMode = "gdb",
 				miDebuggerPath = "arm-none-eabi-gdb",
-				miDebuggerServerAddress = "localhost:4242", -- st-util 預設監聽 4242
+				miDebuggerServerAddress = "localhost:4242", -- 固定連接 4242
 				setupCommands = {
 					{ text = "-enable-pretty-printing", ignoreFailures = true },
 					{ text = "set remotetimeout 10", ignoreFailures = true },
 				},
 				postRemoteConnectCommands = {
-					{ text = "monitor reset", ignoreFailures = true }, -- st-util 重設指令
+					{ text = "monitor reset halt", ignoreFailures = true },
 					{ text = "load", ignoreFailures = false },
-					{ text = "monitor reset", ignoreFailures = true },
+					{ text = "monitor reset halt", ignoreFailures = true },
 					{ text = "delete breakpoints", ignoreFailures = true },
 					{ text = "break Reset_Handler", ignoreFailures = false },
 				},
@@ -129,9 +259,9 @@ return {
 		end
 
 		local arm_embedded_config = {
-			make_stm32_config("STM32 Blue Pill — st-util", "blue", "stlink"),
-			make_stm32_config("STM32 Black Pill — st-util", "black", "stlink"),
-			make_stm32_config("STM32 Green Pill — st-util", "green", "stlink"),
+			make_stm32_config("STM32 Auto-OpenOCD (CMSIS-DAP)", "stm32f411", "dap"),
+			make_stm32_config("STM32 Auto-st-util (ST-Link)",   "stm32f411", "stlink"),
+			make_stm32_config("STM32 Auto-OpenOCD (J-Link)",    "stm32f411", "jlink"),
 		}
 
 		local function get_combined_configs()
@@ -152,14 +282,13 @@ return {
 		dap.configurations.asm = configs
 
 		---------------------------------------------------------------------------
-		-- 4. 關鍵防禦：阻斷 dapui 內部特殊虛窗引發的錯誤提示
-    -- cmake -DBOARD=GREEN_PILL -DPROBE=stlink -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Debug -B build/green-stlink -DCMAKE_EXPORT_COMPILE_COMMANDS=ON  && cmake --build build/green-stlink
+		-- 4. 防禦：阻斷 dapui 特殊虛窗引發的錯誤提示
 		---------------------------------------------------------------------------
 		local dapui_types = { "dapui_console", "dapui_watches", "dapui_stacks", "dapui_breakpoints", "dapui_variables", "dap-repl" }
 		for _, ft in ipairs(dapui_types) do dap.configurations[ft] = {} end
 
 		---------------------------------------------------------------------------
-		-- 5. 終極無敵：獨立 ASM 反組譯視窗渲染引擎
+		-- 5. 獨立 ASM 反組譯視窗渲染引擎
 		---------------------------------------------------------------------------
 		local asm_buf = nil
 		local asm_win = nil
@@ -175,7 +304,7 @@ return {
 				vim.cmd("rightbelow vsplit")
 				asm_win = vim.api.nvim_get_current_win()
 				vim.api.nvim_win_set_buf(asm_win, asm_buf)
-				vim.api.nvim_win_set_width(asm_win, 65) -- 微調寬度更適合看彙編
+				vim.api.nvim_win_set_width(asm_win, 65)
 				vim.wo[asm_win].number = false
 				vim.wo[asm_win].relativenumber = false
 				vim.wo[asm_win].signcolumn = "no"
@@ -187,7 +316,6 @@ return {
 			local session = dap.session()
 			if not session then return end
 
-			-- 純底層一體化發送，杜絕變數監聽，抓取目前 PC 周圍 30 行的反組譯
 			session:request("evaluate", {
 				expression = "-exec disassemble $pc-30, $pc+30",
 				context = "repl",
@@ -211,17 +339,14 @@ return {
 			end)
 		end
 
-		-- 全自動底層單步與刷新管道（徹底防止錯誤噴在 REPL 畫面上）
 		local function step_asm_backend(gdb_cmd)
 			local session = dap.session()
 			if not session then return end
 
-			-- 關鍵治本：不用 dap.repl.execute，直接發送底層 evaluate 執行單步
 			session:request("evaluate", {
 				expression = "-exec " .. gdb_cmd,
 				context = "repl",
 			}, function(_, _)
-				-- 當除錯器單步完成後，延遲 30 毫秒立刻重繪右側組合語言視窗
 				vim.defer_fn(update_asm_view, 30)
 			end)
 		end
@@ -237,6 +362,7 @@ return {
 		keymap.set("n", "<leader>do", dap.step_over, { desc = "DAP: Step Over" })
 		keymap.set("n", "<leader>dt", function()
 			dap.terminate()
+			stop_debug_servers()
 			if asm_win and vim.api.nvim_win_is_valid(asm_win) then
 				vim.api.nvim_win_close(asm_win, true)
 			end
@@ -244,7 +370,7 @@ return {
 		keymap.set("n", "<leader>du", dapui.toggle, { desc = "DAP: Toggle UI" })
 		keymap.set("n", "<leader>dr", dap.repl.open, { desc = "DAP: Open REPL" })
 
-		-- ── 【一鍵手動開啟/重新整理 ASM 視窗】 ──
+		-- 手動開啟/重新整理 ASM 視窗
 		keymap.set("n", "<leader>da", function()
 			local session = dap.session()
 			if not session then print("沒有正在執行的除錯 Session！") return end
@@ -252,7 +378,7 @@ return {
 			update_asm_view()
 		end, { desc = "DAP: Open/Refresh ASM Window" })
 
-		-- ── 【組合語言專用單步除錯（底層靜音快閃版）──
+		-- 組合語言單步除錯
 		keymap.set("n", "<leader>dsi", function()
 			local session = dap.session()
 			if session then
@@ -260,7 +386,6 @@ return {
 					dap.repl.execute("si")
 					dap.repl.execute("disassemble --frame")
 				else
-					-- 走底層 evaluate 的 stepi，REPL 再也不會噴任何髒字
 					step_asm_backend("stepi")
 				end
 			end
@@ -273,7 +398,6 @@ return {
 					dap.repl.execute("ni")
 					dap.repl.execute("disassemble --frame")
 				else
-					-- 走底層 evaluate 的 nexti，REPL 再也不會噴任何髒字
 					step_asm_backend("nexti")
 				end
 			end
