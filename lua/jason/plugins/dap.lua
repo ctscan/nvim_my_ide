@@ -119,7 +119,7 @@ return {
 		}
 
 		---------------------------------------------------------------------------
-		-- 3. STM32 / ARM Embedded 設定與自動選單 (OpenOCD, st-util)
+		-- 3. STM32 / ARM Embedded 設定與自動對應 (OpenOCD, st-util)
 		---------------------------------------------------------------------------
 		dap.adapters.cppdbg = {
 			type = "executable",
@@ -127,7 +127,22 @@ return {
 			command = vim.fn.stdpath("data") .. "/mason/bin/OpenDebugAD7",
 		}
 
-		-- scan build/ sub-directory, if more than 1, pop up menu
+		-- 板子名稱與 OpenOCD Target Config 的映射表 (請依您的需求自由擴充)
+		local board_target_map = {
+			["stm32f0"]     = "target/stm32f0x.cfg",
+			["stm32f072"]   = "target/stm32f0x.cfg",
+			["stm32f103"]   = "target/stm32f1x.cfg",
+			["stm32f1"]     = "target/stm32f1x.cfg",
+			["stm32f4"]     = "target/stm32f4x.cfg",
+			["stm32f401"]   = "target/stm32f4x.cfg",
+			["stm32f411"]   = "target/stm32f4x.cfg",
+			["stm32f407"]   = "target/stm32f4x.cfg",
+			["stm32l4"]     = "target/stm32l4x.cfg",
+			["esp32"]       = "target/esp32.cfg",
+      ["rp2040"]      = "target/rp2040.cfg",  -- Added for Raspberry Pi Pico / RP2040
+		}
+
+		-- 掃描 build/ 目錄，若有多個則跳出選單
 		local function get_target_board(default_board, callback)
 			local build_dir = vim.fn.getcwd() .. "/build/"
 			local dirs = vim.fn.glob(build_dir .. "*", false, true)
@@ -163,12 +178,68 @@ return {
 			return vim.fs.normalize(user_input)
 		end
 
-		-- 自動選擇 Target CFG 並開啟 OpenOCD / st-util (GDB Port: 4242)
-		local function start_debug_server(probe, callback)
-			stop_debug_servers() -- close previous session
+		-- 根據傳入的 Target Config 直接啟動 OpenOCD
+		local function launch_openocd(probe, target_cfg, callback)
+			stop_debug_servers()
+
+			local interface_map = {
+				dap = "interface/cmsis-dap.cfg",
+				jlink = "interface/jlink.cfg",
+			}
+			local interface_cfg = interface_map[probe] or "interface/cmsis-dap.cfg"
+			local is_f0 = target_cfg:find("stm32f0") ~= nil
+
+			local cmd = { "openocd" }
+
+			if probe == "jlink" then
+				vim.list_extend(cmd, {
+					"-f", interface_cfg,
+					"-c", "transport select swd",
+					"-c", "adapter speed 1000",
+					"-f", target_cfg,
+				})
+			else
+				vim.list_extend(cmd, {
+					"-f", interface_cfg,
+					"-f", target_cfg,
+					"-c", "adapter speed 1000",
+				})
+			end
+
+			if is_f0 then
+				vim.list_extend(cmd, {
+					"-c", "gdb_memory_map disable",
+				})
+			end
+
+			vim.list_extend(cmd, {
+				"-c", "reset_config none separate",
+				"-c", "gdb_port 4242",
+			})
+
+			vim.notify(string.format("正在啟動 OpenOCD (%s + %s)...", interface_cfg, target_cfg), vim.log.levels.INFO)
+
+			openocd_job_id = vim.fn.jobstart(cmd, {
+				on_stdout = function() end, -- Mute stdout
+				on_stderr = function() end, -- Mute stderr
+				on_exit = function(_, code)
+					if code ~= 0 and code ~= 143 then
+						vim.notify("OpenOCD 異常退出，Exit code: " .. code, vim.log.levels.ERROR)
+					end
+				end,
+			})
+
+			vim.defer_fn(function()
+				callback()
+			end, 500)
+		end
+
+		-- 啟動 Debug Server (自動對應 Target，找不到才彈選單)
+		local function start_debug_server(probe, board, callback)
+			stop_debug_servers()
 
 			-------------------------------------------------------------------------------------
-			-- 情況 A：選取 ST-Link --> 直接啟動 st-util
+			-- 情況 A：ST-Link 直接啟動 st-util
 			-------------------------------------------------------------------------------------
 			if probe == "stlink" then
 				vim.notify("Starting st-util (GDB @ 4242)...", vim.log.levels.INFO)
@@ -187,15 +258,26 @@ return {
 			end
 
 			-------------------------------------------------------------------------------------
-			-- 情況 B：其他 Probe (DAP-Link, J-Link) -> 彈出 Target 選單並啟動 OpenOCD
+			-- 情況 B：DAP-Link / J-Link 自動搜尋對應，找不到時才彈窗
 			-------------------------------------------------------------------------------------
-			local interface_map = {
-				dap = "interface/cmsis-dap.cfg",
-				jlink = "interface/jlink.cfg",
-			}
+			local matched_target = nil
 
-			local interface_cfg = interface_map[probe] or "interface/cmsis-dap.cfg"
+			-- 進行精準與模糊匹配 (例如 board 為 "stm32f103_evt" 能匹配 "stm32f103" 或 "stm32f1")
+			for key, cfg in pairs(board_target_map) do
+				if board:lower():find(key:lower(), 1, true) then
+					matched_target = cfg
+					break
+				end
+			end
 
+			-- 1. 若找到對應檔，直接啟動 OpenOCD，免選單！
+			if matched_target then
+				launch_openocd(probe, matched_target, callback)
+				return
+			end
+
+			-- 2. 若找不到對應，跳出 Target 手動選單
+			vim.notify("未在預設 Map 找到對應 Target，請手動選擇", vim.log.levels.WARN)
 			local target_options = {
 				"target/stm32f0x.cfg (F07x Green Pill)",
 				"target/stm32f1x.cfg (F103 Blue Pill)",
@@ -219,68 +301,7 @@ return {
 					target_cfg = choice:match("^(%S+)")
 				end
 
-				stop_debug_servers()
-
-				-- 全域判斷 Target 是否為 STM32F0 系列
-				local is_f0 = target_cfg:find("stm32f0") ~= nil
-
-				-- 組裝 OpenOCD 指令
-				local cmd = { "openocd" }
-
-				if probe == "jlink" then
-					vim.list_extend(cmd, {
-						"-f", interface_cfg,
-						"-c", "transport select swd",
-						"-c", "adapter speed 1000",
-						"-f", target_cfg,
-					})
-				else
-					-- CMSIS-DAP 專用參數
-					vim.list_extend(cmd, {
-						"-f", interface_cfg,
-						"-f", target_cfg,
-						"-c", "adapter speed 1000",
-					})
-				end
-
-				-- 針對 STM32F0 系列加入記憶體映射防護 (解決 F072 握手被拒，但不影響 F103 load)
-				if is_f0 then
-					vim.list_extend(cmd, {
-						"-c", "gdb_memory_map disable",
-					})
-				end
-
-				-- 統一指定重置選項與 GDB 通訊 Port
-				vim.list_extend(cmd, {
-					"-c", "reset_config none separate",
-					"-c", "gdb_port 4242",
-				})
-
-				vim.notify(string.format("正在啟動 OpenOCD (%s + %s)...", interface_cfg, target_cfg), vim.log.levels.INFO)
-
-				openocd_job_id = vim.fn.jobstart(cmd, {
-					--on_stderr = function(_, data)
-					--	if data then
-					--		local err_msg = table.concat(data, "\n"):gsub("^%s*(.-)%s*$", "%1")
-					--		if #err_msg > 0 and not err_msg:find("Info :") then
-					--			-- 過濾常態 Info 訊息，有重要錯誤時提示
-					--			vim.schedule(function()
-					--				vim.notify("OpenOCD stderr: " .. err_msg, vim.log.levels.WARN)
-					--			end)
-					--		end
-					--	end
-					--end,
-					on_exit = function(_, code)
-						if code ~= 0 and code ~= 143 then
-							vim.notify("OpenOCD 異常退出，Exit code: " .. code, vim.log.levels.ERROR)
-						end
-					end,
-				})
-
-				-- 延遲 500ms 確保 OpenOCD 完成開埠（Port 4242），防止 GDB 連線超時
-				vim.defer_fn(function()
-					callback()
-				end, 500)
+				launch_openocd(probe, target_cfg, callback)
 			end)
 		end
 
@@ -293,7 +314,7 @@ return {
 					local co = coroutine.running()
 
 					get_target_board(default_board, function(actual_board)
-						start_debug_server(probe, function()
+						start_debug_server(probe, actual_board, function()
 							vim.notify(string.format("Board: %s", actual_board), vim.log.levels.INFO)
 
 							vim.defer_fn(function()
