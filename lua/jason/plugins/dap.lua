@@ -128,7 +128,6 @@ return {
 		}
 
 		local function find_elf(board)
-			vim.notify("using: " .. board, vim.log.levels.INFO)
 			local build_dir = vim.fn.getcwd() .. "/build/" .. board .. "/app/"
 			local elf = vim.fn.glob(build_dir .. "/*.elf")
 			if elf ~= "" then return elf end
@@ -200,14 +199,24 @@ return {
 				stop_debug_servers()
 
 				-- 組裝 OpenOCD 指令
-				local cmd = {
-					"openocd",
-					"-f", interface_cfg,
-					"-f", target_cfg,
-					"-c", "gdb_port 4242",
-				}
+				local cmd = { "openocd" }
+        -- jlink default JTAG, need add SWD option for current usage
+        if probe == "jlink" then
+          vim.list_extend(cmd, {
+  					"-f", interface_cfg,
+  					"-c", "transport select swd",
+  					"-f", target_cfg,
+  					"-c", "gdb_port 4242",
+          })
+        else
+          vim.list_extend(cmd, {
+  					"-f", interface_cfg,
+  					"-f", target_cfg,
+  					"-c", "gdb_port 4242",
+          })
+        end
 
-				vim.notify("正在啟動 OpenOCD (" .. interface_cfg .. " + " .. target_cfg .. ")...", vim.log.levels.INFO)
+        vim.notify(string.format("正在啟動 OpenOCD (%s + %s)...", interface_cfg, target_cfg), vim.log.levels.INFO)
 
 				-- 使用 jobstart 背景開啟 OpenOCD，並捕獲錯誤輸出
 				openocd_job_id = vim.fn.jobstart(cmd, {
@@ -234,8 +243,11 @@ return {
 					-- 使用 coroutine 等待 OpenOCD 選單完成後再回傳 ELF 路徑
 					local co = coroutine.running()
 					start_debug_server(probe, function()
-						local elf = find_elf(board)
-						coroutine.resume(co, elf)
+            vim.notify(string.format("Board: %s", board), vim.log.levels.INFO)
+            vim.defer_fn(function()
+						  local elf = find_elf(board)
+						  coroutine.resume(co, elf)
+            end, 1000)
 					end)
 					return coroutine.yield()
 				end,
